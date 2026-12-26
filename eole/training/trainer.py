@@ -305,12 +305,17 @@ class Trainer:
             self._train_step(batches, normalization, total_stats, report_stats, step=step)
             if self.optim.training_step == step:
                 continue
+            if batches and isinstance(batches[-1], dict) and "_cursor" in batches[-1]:
+                train_iter.commit(batches[-1])
             self._maybe_clear_device_cache(step)
 
             # Update moving average
             if self.config.average_decay > 0 and i % self.config.average_every == 0:
                 self._update_average(step)
 
+            # Capture before the reporting manager resets the interval.
+            if on_progress is not None:
+                training_metrics = report_stats.scalars()
             # Report training progress
             report_stats = self._maybe_report_training(
                 step, train_steps, self.optim.learning_rate(step=step), report_stats
@@ -335,6 +340,13 @@ class Trainer:
 
                 # Check early stopping
                 stop = self._should_stop_early(valid_stats, step)
+                if (
+                    self.earlystopper is not None
+                    and self.config.rl_algorithm == "dpo"
+                    and self.earlystopper.current_step_best == step
+                    and self.model_saver is not None
+                ):
+                    self.model_saver.save_best(step, moving_average=self.moving_average)
 
             if on_progress is not None:
                 ppl = (
@@ -342,7 +354,16 @@ class Trainer:
                     if valid_stats is not None and valid_stats.n_tokens and self.batch_objective is None
                     else None
                 )
-                on_progress(TrainingProgress(step, train_steps or None, learning_rate, ppl))
+                on_progress(
+                    TrainingProgress(
+                        step,
+                        train_steps or None,
+                        learning_rate,
+                        ppl,
+                        training_metrics=training_metrics,
+                        validation_metrics=valid_stats.scalars() if valid_stats is not None else {},
+                    )
+                )
 
             if validation_due and self.n_gpu > 1 and self.earlystopper is not None:
                 stop = broadcast_stop(stop, torch.cuda.current_device())
@@ -683,6 +704,7 @@ def build_trainer(config, device_id, model, vocabs, optim, model_saver=None, bat
         eole.utils.EarlyStopping(
             running_config.early_stopping,
             scorers=eole.utils.scorers_from_config(config),
+            consecutive=running_config.rl_algorithm == "dpo",
         )
         if running_config.early_stopping > 0
         else None
@@ -772,7 +794,10 @@ def _build_rl_trainer(
             running_config.rl_gen_temperature != 1 or running_config.rl_gen_top_k or running_config.rl_gen_top_p
         ):
             raise ValueError("Decoder REINFORCE requires unfiltered unit-temperature sampling")
+        from eole.inputters.decoder_text import prepare_tokenizer
+
         tokenizer = Tokenizer.from_file(spec.path)
+        special_ids = prepare_tokenizer(tokenizer, vocabs["specials"], vocabs)
     if n_gpu > 1:
         raise ValueError("Use one device for post-training")
     reference_model = None
@@ -784,6 +809,8 @@ def _build_rl_trainer(
         ref_vocab = dict_to_vocabs(_ref_meta["vocab"])
         if any(ref_vocab[k].tokens_to_ids != vocabs[k].tokens_to_ids for k in ("src", "tgt")):
             raise ValueError("Reference vocabulary mismatch")
+        if model.is_decoder_only and prepare_tokenizer(tokenizer, ref_vocab["specials"], ref_vocab) != special_ids:
+            raise ValueError("Reference padding or EOS mismatch")
         settings = running_config.model_copy(update=dict(train_from=running_config.rl_reference_model))
         reference_model = _ref_model_class.for_training(
             _ref_meta["config"].model,

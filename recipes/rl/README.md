@@ -8,6 +8,21 @@ scorer reward. Run commands from the repository root on a source checkout after
 checkpoint, tokenizer/vocabulary, and aligned prompt/reference files before
 launching. It does not download a model or dataset.
 
+### Decoder input limits
+
+SFT, DPO and the evaluation scripts encode the user line and the assistant
+prefix separately. Rollouts use the same prompt from the completion mask.
+Use a tokenizer matching both sides of the loaded checkpoint and distinct
+padding and EOS IDs. The reference checkpoint must agree on those IDs.
+
+For DPO, both answers must fit including EOS. For decoder REINFORCE and
+GRPO, leave room for the complete reference and for `rl_gen_max_length`
+generated tokens. The prompt length plus the longer of those two lengths
+minus one must fit both `sft_tokenize.max_length` (when set) and the decoder
+context. The final token is predicted from the preceding tokens. Oversized
+reward inputs fail with a corpus or file and one-based line number as the
+stream is read. Ordinary SFT still supports truncation.
+
 ## Decoder-only smoke test
 
 From [the hybrid recipe](../fineweb-edu-and-more/SFT.md), set the same
@@ -186,6 +201,26 @@ log likelihood ratios against the frozen reference. The objective averages
 negative log sigmoid of this margin over accumulated pairs. Validation
 reports mean loss, mean margin and the fraction of strictly positive margins.
 Identical starting weights give loss near 0.693 with dropout disabled.
+To stop after three consecutive validations without improvement, set
+`early_stopping: 3` and provide a nonempty `valid` preference file.
+DPO minimizes `dpo_loss` by default. To maximize a different metric set
+`early_stopping_criteria` to `preference_accuracy` or `reward_margin`.
+A tie consumes one validation of patience. Set `valid_steps` within the run.
+
+Each improvement saves a checkpoint even between periodic saves. With a
+positive `keep_checkpoint`, the best step survives outside the rolling window
+until replaced. With `keep_checkpoint: 0`, no files are saved. Python exposes
+`best_step` and `best_checkpoint` on the training result. The ordinary
+`checkpoint` still refers to the final step. Selection restarts with the default iterator restart.
+
+For exact DPO continuation use `pipeline.resume(step_path, mode="exact")`
+or set `training.train_from` to a completed step, `reset_optim: none` and
+`resume_mode: exact`. Keep the prior best step directory available.
+The saved byte offset, line and repeat count advance only after an update.
+The worker checks content hashes for both JSONL files, tokenizer and frozen
+reference metadata and weights, read once at startup. Keep those files
+immutable while training. Validation always starts from its first pair.
+Leave `early_stopping: 0` to disable selection.
 The four training pairs and one validation pair only exercise the workflow.
 
 ## Verifiable arithmetic rewards
@@ -196,13 +231,18 @@ The MATH scorer compares exact signed integers, grouped thousands, decimals,
 integer fractions and percentages. Give a bare number or finish reasoning
 with one line starting with `####` followed by the number. Units, expressions,
 multiple markers and zero denominators fail. Invalid gold answers stop training.
-Keep references short enough to avoid truncation. By default only correctness
+Decoder REINFORCE and GRPO reject references that would be truncated.
+Set both `max_completion_length` and `max_length` high enough for the full
+answer including EOS. Ordinary SFT still allows truncated answers.
+By default only correctness
 counts. With `rl_format_weight: 0.1`, a well-formed marked answer earns 0.1
 even if wrong and correctness contributes the remaining 0.9.
 
 ## Group relative policy optimization
 
 See the [Qwen scheduling comparison](scheduling/README.md) for a one-step benchmark with supervised controls.
+See the [GSM8K comparison](gsm/README.md) for multi-step word problems, sampled answers and transfer to SVAMP.
+See [Countdown](countdown/README.md) for a verifier-only comparison with multiple valid expressions.
 
 Run `eole train -c ../rl/grpo.yaml` in the same environment with a fresh
 output. Each accumulated prompt gets four samples. Rewards are standardized
@@ -270,3 +310,60 @@ Start with cached generation on one GPU. Reference offload saved 0.69 GiB
 on the policy GPU. Five updates are too few to establish a reliable speed
 advantage between the cached placements. Remeasure with your context length
 and group size before choosing a placement.
+
+## Reading training reports
+
+Progress metrics cover the current reporting interval. DPO loss and accuracy
+are weighted by pair count, reward by sampled response, and flat and accepted
+fractions by prompt group. Gold NLL uses supervised tokens. Policy training
+reports loss and token throughput. Perplexity applies to teacher-forced
+validation. In Python, each progress event exposes `training_metrics` for the
+interval so far and `validation_metrics` for that step, empty between validations.
+
+### Exact recovery for decoder conversations
+
+For single-worker SFT, REINFORCE or GRPO, set `training.rl_ordered_stream: true`
+from the first run. Use sentence batches and local `train` and optional
+`valid` conversation JSONL with only `sft_tokenize`. This reader processes
+file order directly, without shuffling, bucketing or loader workers. The
+default dynamic reader still supports restarting the iterator.
+
+For all three algorithms, keep the data, tokenizer, reference model (if used),
+device and deterministic kernels unchanged. Exact resume does not support
+LoRA (`lora_layers` or `lora_embedding`) or weight averaging (`average_decay`).
+
+SFT and REINFORCE can resume from each saved optimizer step with
+`pipeline.resume(path, mode="exact")`. The cursor follows the last batch
+in the accumulation window, including a partial batch at the end of a file.
+
+For GRPO, choose a save interval divisible by `rl_updates_per_group`. With two updates
+per collection, steps 2, 4 and 6 are boundaries. Resume one of those steps
+using `pipeline.resume(path, mode="exact")` or the DPO resume settings above.
+A separate rollout replica has independent random state and does not support
+exact recovery. A mid-collection checkpoint records why exact resume is
+unavailable in `recovery.json`. It can still initialize weights or restart
+iteration. Keep a boundary checkpoint if the final step falls mid-collection.
+
+GRPO reports cumulative `collected_groups` and `generated_responses` once per
+collection, even when responses are reused. Each `schedule_steps` increment
+counts as either `applied_updates` or `skipped_updates`. A flat collection
+without an auxiliary signal advances the schedule while leaving Adam moments
+and weights untouched. KL and supervised terms can still produce updates.
+Counters carry across exact resumes and start fresh on iterator restart.
+
+### Offline post-training checks
+
+From the repository root, run `bash tests/run_post_training.sh training`
+with the training extra and pytest installed. The fixtures build their own
+tiny decoder, tokenizer and data. They exercise SFT, DPO, REINFORCE and GRPO
+through checkpoint reload, validation and greedy generation, plus deterministic
+recovery. No Hub access is needed after dependency installation.
+
+Use `bash tests/run_post_training.sh gemma3` for both vision layouts with
+Transformers 5.25.1 and torchvision 0.29.2. Use `bash tests/run_post_training.sh cuda`
+for fixed-response cache parity on a GPU. The workflow pins PyTorch 2.15.0,
+records the device and versions in the job summary and fails on skipped cases.
+The cached rollout job checks the PyTorch fallback on CUDA. It skips building
+`eole._ops` and does not install FlashAttention, so it does not cover native kernels.
+The CUDA and distributed jobs follow the repository's `EOLE_GPU_CI` and
+`EOLE_DISTRIBUTED_CI` settings.

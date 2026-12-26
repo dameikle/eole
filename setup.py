@@ -20,7 +20,7 @@ EOLE_CSRC = path.join(this_directory, "csrc")
 # example "0.7.1+cu132torch215". PyPI and source installs leave it empty. The
 # same build can pin the torch requirement to the ABI it compiled against;
 # the default keeps the documented torch window.
-_VERSION = "0.7.3" + environ.get("EOLE_WHEEL_LOCAL_VERSION", "")
+_VERSION = "0.7.4" + environ.get("EOLE_WHEEL_LOCAL_VERSION", "")
 _TORCH_REQUIREMENT = environ.get("EOLE_WHEEL_TORCH_REQUIREMENT", ">=2.14.1,<2.16")
 
 
@@ -112,6 +112,7 @@ ext_modules, cmdclass = get_ext_modules_and_cmdclass()
 # Optional dependency stacks: each extra restores one optional feature, and
 # "all" installs every stack at once, derived so it cannot drift from them.
 OPTIONAL_STACKS = {
+    "fla": ["fla-core==0.6.2"],
     "train": ["datasets", "tensorboard>=2.18.0"],
     "transforms": ["spacy", "pyahocorasick", "fasttext-wheel", "rapidfuzz"],
     "ct2": ["ctranslate2>=4,<5"],

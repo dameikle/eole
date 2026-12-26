@@ -7,6 +7,8 @@ from eole.config.config import Config, get_config_dict
 from eole.config.common import RunningConfig, LoRaConfig, QuantizeConfig
 from eole.utils.logging import logger
 
+DPO_METRICS = {"dpo_loss": False, "preference_accuracy": True, "reward_margin": True}  # higher is better
+
 
 class OptimizerConfig(Config):
     """
@@ -84,8 +86,17 @@ class OptimizerConfig(Config):
         default="none", description="Custom decay method to use."
     )
     warmup_steps: int = Field(default=4000, description="Number of warmup steps for custom decay.")
+    resume_mode: Literal["restart", "exact"] = Field(
+        default="restart", description="Restart data iteration or restore a committed cursor and random state."
+    )
     reset_optim: Literal["none", "all", "states", "keep_states"] = Field(
-        default="none", description="Optimization resetter when using train_from."
+        default="none",
+        description=(
+            "When loading train_from, none restores everything, all starts fresh, "
+            "states resets optimizer state and AMP scaler but keeps the checkpoint training config "
+            "(including learning rate) and step counters. keep_states restarts the schedule with the "
+            "new config and restores moments and AMP scaler for the same optimizer."
+        ),
     )  # note: this is validated against update_vocab in TrainingConfig
 
 
@@ -297,7 +308,7 @@ class TrainingConfig(
         "Required only when rl_kl_coef != 0.",
     )
     rl_rollout_batch_size: int = Field(
-        default=1, ge=1, description="Parallel cached samples per GRPO prompt. One uses full prefixes."
+        default=1, ge=1, description="Maximum cached GRPO samples per batch, across prompts. One uses full prefixes."
     )
     rl_reference_device: int | None = Field(
         default=None, ge=0, description="Optional CUDA index for a frozen GRPO reference."
@@ -306,10 +317,19 @@ class TrainingConfig(
         default=None, ge=0, description="Optional CUDA index for a GRPO sampling replica."
     )
     rl_num_rollouts: int = Field(default=1, ge=1, description="Samples per prompt for GRPO.")
+    rl_ordered_stream: bool = Field(default=False, description="Read local decoder conversation JSONL in file order.")
     rl_updates_per_group: int = Field(default=1, ge=1, description="Optimizer steps per frozen rollout group.")
+    rl_group_objective: Literal["grpo", "filtered"] = Field(
+        default="grpo",
+        description="Loss on each rollout group. 'filtered' imitates the first full-reward sample "
+        "and skips groups without one (online filtered SFT).",
+    )
+    rl_sft_coef: float = Field(
+        default=0.0, ge=0, allow_inf_nan=False, description="Weight of per-token gold completion NLL in GRPO."
+    )
     rl_clip: float = Field(default=0.2, gt=0, lt=1, description="GRPO likelihood ratio clipping radius.")
     rl_score_batch_size: int = Field(default=2, ge=1, description="Maximum GRPO responses scored per microbatch.")
-    rl_gen_max_length: int = Field(default=256, description="Maximum generation length for RL rollouts.")
+    rl_gen_max_length: int = Field(default=256, ge=1, description="Maximum generation length for RL rollouts.")
     rl_gen_temperature: float = Field(default=1.0, description="Sampling temperature for RL rollouts.")
     rl_gen_top_k: int = Field(default=0, description="Top-k sampling for RL rollouts (0 disables it).")
     rl_gen_top_p: float = Field(default=0.0, description="Top-p (nucleus) sampling for RL rollouts (0 disables it).")
@@ -404,8 +424,20 @@ class TrainingConfig(
         if self.lora_embedding and (self.freeze_encoder or self.freeze_decoder):
             raise ValueError("Cannot use LoRa embedding with Enc/Dec-oder freezing")
 
+        if self.rl_ordered_stream and (
+            self.rl_algorithm not in (None, "reinforce", "grpo") or self.batch_type != "sents" or self.world_size != 1
+        ):
+            raise ValueError("Ordered SFT, REINFORCE or GRPO requires a single worker and sentence batches")
         if self.rl_rollout_device is not None and self.rl_rollout_batch_size == 1:
             raise ValueError("A rollout replica requires cached sampling")
+        if self.rl_algorithm != "grpo" and self.rl_sft_coef:
+            raise ValueError("rl_sft_coef requires GRPO")
+        if self.rl_group_objective == "filtered" and (
+            self.world_size > 1 or self.rl_reward_metric not in ("MATH", "COUNTDOWN")
+        ):
+            raise ValueError("The filtered objective requires a single process and MATH or COUNTDOWN reward")
+        if self.rl_group_objective == "filtered" and self.rl_algorithm != "grpo":
+            raise ValueError("The filtered objective requires GRPO rollouts")
         if self.rl_algorithm != "grpo" and (
             self.rl_reference_device is not None
             or self.rl_rollout_device is not None
@@ -413,6 +445,14 @@ class TrainingConfig(
         ):
             raise ValueError("Rollout and reference placement require GRPO")
         if self.rl_algorithm == "dpo":
+            if self.early_stopping > 0 and self.early_stopping_criteria is not None:
+                criteria = self.early_stopping_criteria
+                if isinstance(criteria, str):
+                    criteria = [criteria]
+                if len(criteria) != 1 or criteria[0] not in DPO_METRICS:
+                    raise ValueError(
+                        "DPO early stopping requires one of dpo_loss, preference_accuracy or reward_margin"
+                    )
             if not self.rl_reference_model or self.batch_type != "sents" or self.rl_kl_coef or self.rl_reward_metric:
                 raise ValueError("DPO requires rl_reference_model, sentence batches and no external KL or reward")
         elif self.rl_algorithm is not None:

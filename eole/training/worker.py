@@ -72,8 +72,13 @@ class TrainingInitializer:
         self, config: TrainConfig, transforms_cls: Any, metadata: Optional[Dict[str, Any]]
     ) -> Tuple[Dict, Any]:
         """Prepare vocabularies and transforms."""
-        specials = get_specials(config, transforms_cls)
-        vocabs = build_vocab(config, specials)
+        # Use metadata vocabs if not updating
+        if config.training.train_from and not config.training.update_vocab:
+            logger.info("Keeping metadata vocabulary")
+            vocabs = dict_to_vocabs(metadata["vocab"])
+        else:
+            specials = get_specials(config, transforms_cls)
+            vocabs = build_vocab(config, specials)
 
         prepare_pretrained_embeddings(config, vocabs)
         transforms = make_transforms(config, transforms_cls, vocabs)
@@ -81,11 +86,6 @@ class TrainingInitializer:
         # Handle sample saving
         if config.n_sample != 0:
             self._save_sample_and_exit(config, transforms)
-
-        # Use metadata vocabs if not updating
-        if config.training.train_from and not config.training.update_vocab:
-            logger.info("Keeping metadata vocabulary")
-            vocabs = dict_to_vocabs(metadata["vocab"])
 
         return vocabs, transforms
 
@@ -120,7 +120,17 @@ class TrainingInitializer:
         updated_config = recursive_update_dict(metadata_non_defaults, new_config, defaults)
         # A checkpoint describes the previous launch. The current process
         # group has already been created using this job's topology.
-        for key in ("world_size", "gpu_ranks", "parallel_mode", "master_ip", "master_port", "gpu_backend", "timeout"):
+        for key in (
+            "resume_mode",
+            "reset_optim",
+            "world_size",
+            "gpu_ranks",
+            "parallel_mode",
+            "master_ip",
+            "master_port",
+            "gpu_backend",
+            "timeout",
+        ):
             updated_config["training"][key] = getattr(self.config.training, key)
         config = TrainConfig(**updated_config)
         config._config_file = self.config._config_file
@@ -177,7 +187,9 @@ def configure_process(config: TrainConfig, device_id: int):
     set_random_seed(config.seed, device_id >= 0)
 
 
-def train_worker(config: TrainConfig, device_id: int, on_progress=None, train_iter=None, valid_iter=None):
+def train_worker(
+    config: TrainConfig, device_id: int, on_progress=None, train_iter=None, valid_iter=None, recovery_source=None
+):
     """Start training on `device_id`."""
     configure_process(config, device_id)
     if device_id == -1 or config.training.gpu_ranks[device_id] == 0:
@@ -206,8 +218,21 @@ def train_worker(config: TrainConfig, device_id: int, on_progress=None, train_it
     context, trainer = prepare_trainer(config, device_id)
 
     preferences = getattr(context.config.training, "rl_algorithm", None) == "dpo"
+    ordered = context.config.training.rl_ordered_stream
     if preferences:
         train_iter, valid_iter = trainer.batch_objective.datasets(context.config)
+    elif ordered:
+        if train_iter is not None or valid_iter is not None:
+            raise ValueError("Ordered conversations cannot use custom iterators")
+
+        from eole.training.ordered_prompts import ordered_prompts
+
+        train_iter, valid_iter = ordered_prompts(context, trainer.model)
+    if preferences or ordered:
+        from eole.training.ordered import input_identity
+
+        train_iter.identity = input_identity(context.config)
+        recovery_source = train_iter
     # Build data iterators
     if train_iter is None:
         offset, stride = data_partition(context.config.training, device_id)
@@ -222,7 +247,7 @@ def train_worker(config: TrainConfig, device_id: int, on_progress=None, train_it
             device_id=device_id,
         )
 
-    if valid_iter is None and not preferences:
+    if valid_iter is None and not (preferences or ordered):
         valid_iter = build_dynamic_dataset_iter(
             context.config,
             context.transforms,
@@ -231,6 +256,9 @@ def train_worker(config: TrainConfig, device_id: int, on_progress=None, train_it
             device_id=device_id,
         )
 
+    from eole.training.recovery import configure_recovery
+
+    configure_recovery(context.config, trainer, recovery_source)
     return _run_training(
         context.config,
         trainer,
@@ -248,7 +276,9 @@ def prepare_trainer(config: TrainConfig, device_id: int):
     initializer = TrainingInitializer(config)
     context = initializer.initialize()
 
-    configure_cuda_backends()
+    # CUDA backend flags also affect CPU attention in subsequent calls.
+    if device_id >= 0 and torch.cuda.is_available():
+        configure_cuda_backends()
 
     # Configure validation transforms
     ValidationConfigurer.configure_validation_transforms(context.config)
@@ -302,7 +332,25 @@ def _run_training(config, trainer, train_iter, valid_iter, valid_steps, save_che
         checkpoint = None
         if config.training.comet_data is None and trainer.model_saver.last_saved_step == step:
             checkpoint = output / f"step_{step}"
-        return TrainingResult(step, output, checkpoint, trainer.stopped_early, config.training.world_size)
+        best_step = best_checkpoint = None
+        if config.training.rl_algorithm == "dpo" and trainer.earlystopper is not None:
+            best_step = trainer.earlystopper.current_step_best or None
+            if trainer.model_saver.best_step is None and best_step and config.training.resume_mode == "exact":
+                previous = Path(config.training.train_from).resolve()
+                candidate = previous.parent / f"step_{best_step}"
+                if candidate.is_dir():
+                    best_checkpoint = candidate
+            if trainer.model_saver.best_step is not None:
+                best_checkpoint = output / f"step_{trainer.model_saver.best_step}"
+        return TrainingResult(
+            step,
+            output,
+            checkpoint,
+            trainer.stopped_early,
+            config.training.world_size,
+            best_step=best_step,
+            best_checkpoint=best_checkpoint,
+        )
     finally:
         trainer.report_manager.close()
 

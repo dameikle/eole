@@ -144,6 +144,8 @@ class PredictConfig(
     LoggingConfig,
     MiscConfig,
 ):
+    bos_token: str | None = Field(default=None, description="Beginning-of-sequence token supplied to chat templates.")
+    eos_token: str | None = Field(default=None, description="End-of-sequence token supplied to chat templates.")
     transforms: List[str] | None = Field(default=[], description="Transforms applied to the input before decoding.")
     transforms_configs: NestedAllTransformsConfig | None = Field(
         default_factory=NestedAllTransformsConfig,
@@ -349,6 +351,9 @@ class PredictConfig(
             transforms_configs = recursive_model_fields_set(self.transforms_configs)
             transforms_configs.update(config_dict.get("transforms_configs", {}))
             update_dict["transforms_configs"] = NestedAllTransformsConfig(**transforms_configs)
+        for key in ("bos_token", "eos_token"):
+            if key in config_dict and key not in self.model_fields_set:
+                update_dict[key] = config_dict[key]
         # Only the operator may select or enable a local speech detector.
         for key, value in (config_dict.get("inference") or {}).items():
             if key not in self.model_fields_set and key not in ("vad", "vad_mode"):

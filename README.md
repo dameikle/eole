@@ -138,6 +138,13 @@ for the comparison of six through ten draft tokens. The recipe includes
 DFlash2 output is not guaranteed bit-identical to single-token decoding; these
 speed measurements are not a model-quality evaluation.
 
+## Highlights in 0.7.4
+
+- [Pretrain a 350M hybrid decoder](recipes/fineweb-edu-and-more/README.md), evaluate held-out data and resume a packed token stream.
+- [Fine-tune on conversations](recipes/fineweb-edu-and-more/SFT.md) with loss on the final answer or all assistant turns.
+- [Train with preferences or rewards](recipes/rl/README.md) using DPO, REINFORCE or GRPO. Compare [GRPO and supervised training on GSM8K](recipes/rl/gsm/README.md).
+- Read the [upgrade notes](CHANGELOG.md#upgrading-from-073) before continuing a decoder-only training run.
+
 ## Highlights in 0.7.3
 
 - [Translate and score documents](recipes/translation/python.md) or [train and resume a model](recipes/wmt17/python.md) directly from Python, including on multiple GPUs.
@@ -240,6 +247,7 @@ Optional features install as extras:
 | `eole[train]` | Hugging Face `datasets` corpora and TensorBoard logging |
 | `eole[transforms]` | The terminology, inline tags, clean language-id, and fuzzymatch transforms |
 | `eole[ct2]` | The CTranslate2 inference backend |
+| `eole[fla]` | Gated DeltaNet GPU kernels from `fla-core==0.6.2` |
 | `eole[audio]` | Speech input with `torchcodec` |
 | `eole[ui]`, `eole[translation]`, `eole[ocr]`, `eole[rag]`, `eole[wer]`, `eole[trackio]`, `eole[nvfp4]` | Workspace, document, RAG, speech-evaluation, tracking, and NVFP4 extras |
 | `eole[all]` | Every optional extra above, including GPU-specific packages |
@@ -261,7 +269,7 @@ build. On Linux x86-64, download the index first because GitHub serves
 release assets as binary downloads and pip requires HTML for a remote index.
 
 ```bash
-version=0.7.3
+version=0.7.4
 index=$(mktemp --suffix=.html) && \
   curl -fsSL "https://github.com/eole-nlp/eole/releases/download/${version}/wheel-index.html" -o "$index" && \
   python -m pip install "eole[all]==${version}+cu132torch215" --find-links "$index"
@@ -270,6 +278,13 @@ index=$(mktemp --suffix=.html) && \
 Run `eole doctor` to check the installed variant and compiled kernels.
 For 0.7.1, set `version=0.7.1` above to work around the remote index URL
 printed by that version of `eole doctor`.
+
+To validate a locally built CUDA wheel, run `bash tests/run_wheel_gpu.sh dist/*.whl`
+from the matching checkout with one wheel in `dist`. You need a compatible NVIDIA
+GPU and network access to download dependencies. The script installs the wheel in
+a temporary environment and runs Marlin, FLA, cached decoding and SFT checks
+outside the source tree. Set `GPU_PYTHON`, `TORCH_VERSION` and `CUDA_VERSION`
+for a different build (defaults are `python3`, `2.15.0` and `13.2.1`).
 
 ### From source
 
@@ -342,12 +357,11 @@ package alone does not reproduce that environment.
 
 PyTorch selects the compatible Triton version on Linux. The default Docker
 image uses PyTorch 2.15.0 and Triton 3.9.x.
-For Qwen3.5/Qwen3.8 fast gated-delta computation, install
+For Qwen3.5/Qwen3.8 fast gated-delta computation, use the `fla` extra or install
 [FLA kernels (`fla-core`)](https://pypi.org/project/fla-core/):
 
 ```bash
-python -m pip install "fla-core==0.6.0"
-python -c 'from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule; print("FLA gated-delta interfaces loaded")'
+python -m pip install "fla-core==0.6.2"
 ```
 
 Eole also supports the separate CUDA convolution package:

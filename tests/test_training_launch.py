@@ -11,7 +11,9 @@ from eole.training import launcher, parallel
 
 def job(world_size, ranks, mode="data_parallel"):
     return SimpleNamespace(
-        training=SimpleNamespace(world_size=world_size, gpu_ranks=ranks, parallel_mode=mode, comet_data=None),
+        training=SimpleNamespace(
+            resume_mode="restart", world_size=world_size, gpu_ranks=ranks, parallel_mode=mode, comet_data=None
+        ),
         seed=42,
         log_file=None,
         _validate_vocab_config=Mock(),
@@ -63,6 +65,14 @@ def test_device_count_and_comet_checks(monkeypatch):
         launcher.validate_training(config)
     config.training.comet_data = "features"
     with pytest.raises(ValueError, match="COMET.*one process"):
+        launcher.validate_training(config)
+
+
+def test_comet_rejects_ordered_stream():
+    config = job(1, [])
+    config.training.comet_data = "features"
+    config.training.rl_ordered_stream = True
+    with pytest.raises(ValueError, match="COMET.*rl_ordered_stream"):
         launcher.validate_training(config)
 
 

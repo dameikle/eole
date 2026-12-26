@@ -375,7 +375,16 @@ class Optimizer:
             optimizer._scaler = GradScaler(device_type)
 
         if optim_state_dict:
+            # Loading optimizer state also replaces parameter group settings.
+            settings = []
+            if config.training.reset_optim == "keep_states":
+                settings = [
+                    {key: value for key, value in group.items() if key != "params"}
+                    for group in optimizer._optimizer.param_groups
+                ]
             optimizer.load_state_dict(optim_state_dict)
+            for group, options in zip(optimizer._optimizer.param_groups, settings):
+                group.update(options)
 
         return optimizer
 
@@ -402,11 +411,16 @@ class Optimizer:
             # Reset optimizer, but keep options and step counters from checkpoint
             result = ckpt_state_dict.copy()
             result.pop("optimizer", None)
+            result.pop("scaler", None)
             return result, ckpt_config
         elif reset_option == "keep_states":
-            # Reset options (use new config), keep optimizer state only
+            if running_config.optim != ckpt_config.optim:
+                raise ValueError(
+                    f"reset_optim=keep_states cannot change optimizer from {ckpt_config.optim} "
+                    f"to {running_config.optim}. Use reset_optim=all to switch optimizers."
+                )
             # Step counters are intentionally reset for new learning rate schedule
-            return {"optimizer": ckpt_state_dict.get("optimizer")}, running_config
+            return dict(ckpt_state_dict, training_step=1, decay_step=1), running_config
 
         return None, running_config
 
@@ -441,6 +455,7 @@ class Optimizer:
     def state_dict(self) -> dict[str, Any]:
         """Get optimizer state for checkpointing."""
         return {
+            **({"scaler": self._scaler.state_dict()} if self._scaler is not None else {}),
             "training_step": self._training_step,
             "decay_step": self._decay_step,
             "optimizer": self._optimizer.state_dict(),
@@ -450,6 +465,8 @@ class Optimizer:
         """Load optimizer state from checkpoint."""
         self._training_step = state_dict["training_step"]
 
+        if self._scaler is not None and "scaler" in state_dict:
+            self._scaler.load_state_dict(state_dict["scaler"])
         if "decay_step" in state_dict:
             self._decay_step = state_dict["decay_step"]
 
@@ -499,5 +516,18 @@ class Optimizer:
         else:
             self._optimizer.step()
 
+        self.advance_step()
+
+    def step_and_check(self) -> bool:
+        """Report AMP skips only when requested, since reading the scale synchronizes CUDA."""
+        if self._scaler is None:
+            self.step()
+            return True
+        scale = self._scaler.get_scale()
+        self.step()
+        return self._scaler.get_scale() >= scale
+
+    def advance_step(self):
+        """Advance the training schedule without touching parameters or optimizer moments."""
         self._decay_step += 1
         self._training_step += 1
